@@ -1,7 +1,7 @@
-av
 numpy
 mss
 pillow
+lz4
 soundcard
 dxcam; sys_platform == "win32"
-opencv-python-headless; sys_platform == "win32"
+opencv-python-headless
