@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""ScreenBridge (PC) - usa tu telefono o tablet Android como segunda pantalla.
+"""ScreenBridge (PC) - usa tu telefono Android como segunda pantalla.
 
-La PC captura un monitor, lo comprime con LZ4 (solo los cuadros que cambian) y lo envia al
-telefono. Tambien envia el audio, y recibe toques y lapiz (con presion) para controlar la PC.
+La PC captura un monitor, lo codifica en H.264 y lo envia al telefono.
+Tambien envia el audio de la PC y puede recibir toques para mover/clicar el mouse.
 
-  * Monitor virtual (Virtual Display Driver): se activa SOLO mientras hay una conexion y se
-    desactiva al terminar (asi no aparece en la configuracion de pantalla). Necesita ejecutarse
-    como administrador; el programa se reabre solo con permisos de administrador.
-  * Lapiz: se inyecta como lapiz de Windows (Windows Ink), con presion e inclinacion.
+Novedades de esta version:
+  * Activa el monitor virtual (Virtual Display Driver) al conectar y lo desactiva al
+    desconectar. Necesita ejecutarse como administrador (hay un boton para reabrirlo).
+  * Codifica con la GPU (AMD AMF, NVIDIA NVENC o Intel QSV) si esta disponible; si no, usa la CPU.
 
-Dependencias: pip install -r requirements.txt
+Dependencias: pip install av numpy mss soundcard pillow
 Ejecutar:     python screenbridge_pc.py
 """
 import ctypes
@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import queue
+import select
 import shutil
 import socket
 import struct
@@ -26,6 +27,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from fractions import Fraction
 from logging.handlers import RotatingFileHandler
 from tkinter import messagebox, ttk
 
@@ -41,20 +43,13 @@ if sys.platform == "win32":
             pass
 
 PORT = 7777
-T_HELLO, T_FRAME = 0x01, 0x04                       # PC -> telefono
-T_TOUCH, T_KEY, T_PEN = 0x10, 0x11, 0x12            # telefono -> PC
+T_HELLO, T_CONFIG, T_VIDEO = 0x01, 0x02, 0x03      # PC -> telefono
+T_TOUCH, T_KEY = 0x10, 0x11                         # telefono -> PC
 T_AUDIO = 0x20                                      # PC -> telefono
 AUDIO_RATE = 48000
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".screenbridge_pc.json")
 LOG_PATH = os.path.join(os.path.expanduser("~"), "screenbridge.log")
 log = logging.getLogger("screenbridge")
-
-try:
-    import sb_codec                      # compresion LZ4 por tiles (necesita numpy + lz4)
-    CODEC_ERROR = None
-except ImportError as _e:               # se avisa al arrancar, con un mensaje claro
-    sb_codec, CODEC_ERROR = None, _e
-import sb_pen
 
 
 def setup_logging():
@@ -71,6 +66,10 @@ def open_log():
         os.startfile(LOG_PATH)               # solo Windows
     except Exception:  # noqa: BLE001
         pass
+START_CODE = b"\x00\x00\x00\x01"
+# True = descartar frames cuando la tablet/cable no da abasto (menos retraso). Ponlo en False para
+# enviar siempre todo (util para descartar que el descarte sea el problema).
+DROP_ON_BACKLOG = True
 
 
 # ------------------------------------------------------------------ utilidades
@@ -81,9 +80,7 @@ def find_adb():
     if found:
         return found
     env = os.environ
-    here = os.path.dirname(os.path.abspath(__file__))
-    cands = [os.path.join(here, "adb", "adb.exe"), os.path.join(here, "platform-tools", "adb.exe"),
-             os.path.join(here, "adb", "adb"), os.path.join(here, "platform-tools", "adb")]
+    cands = []
     for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         if env.get(var):
             cands.append(os.path.join(env[var], "platform-tools", "adb.exe"))
@@ -110,6 +107,63 @@ def recv_exact(sock, n):
 def read_message(sock):
     mtype, length = struct.unpack(">BI", recv_exact(sock, 5))
     return mtype, recv_exact(sock, length)
+
+
+def split_nals(data):
+    """Separa un flujo H.264 Annex-B en unidades NAL (sin start code)."""
+    idx, i = [], 0
+    while True:
+        j = data.find(b"\x00\x00\x01", i)
+        if j < 0:
+            break
+        idx.append(j)
+        i = j + 3
+    nals = []
+    for k, j in enumerate(idx):
+        end = idx[k + 1] if k + 1 < len(idx) else len(data)
+        nal = data[j + 3:end].rstrip(b"\x00")
+        if nal:
+            nals.append(nal)
+    return nals
+
+
+def is_keyframe(nals):
+    return any((n[0] & 0x1F) == 5 for n in nals)
+
+
+def extract_config(nals):
+    return b"".join(START_CODE + n for n in nals if (n[0] & 0x1F) in (7, 8))
+
+
+def avcc_to_annexb(extra):
+    """Convierte el 'extradata' en formato avcC (SPS/PPS) a Annex-B."""
+    try:
+        out, pos = b"", 6
+        for _ in range(extra[5] & 0x1F):                    # SPS
+            ln = struct.unpack(">H", extra[pos:pos + 2])[0]
+            out += START_CODE + extra[pos + 2:pos + 2 + ln]
+            pos += 2 + ln
+        n_pps = extra[pos]
+        pos += 1
+        for _ in range(n_pps):                              # PPS
+            ln = struct.unpack(">H", extra[pos:pos + 2])[0]
+            out += START_CODE + extra[pos + 2:pos + 2 + ln]
+            pos += 2 + ln
+        return out
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def extradata_config(extra):
+    """SPS/PPS (Annex-B) a partir del extradata del codificador, sea cual sea su formato."""
+    if not extra:
+        return b""
+    extra = bytes(extra)
+    if extra[:3] == b"\x00\x00\x01" or extra[:4] == START_CODE:
+        return extract_config(split_nals(extra))
+    if extra[0] == 1:
+        return avcc_to_annexb(extra)
+    return b""
 
 
 def list_monitors():
@@ -215,57 +269,34 @@ def adb_devices(adb):
     return res
 
 
-def discover_lan(timeout=1.2):
-    """Busca el telefono en la red local con un broadcast UDP. Devuelve su IP o None.
-    El broadcast se envia por CADA tarjeta de red (WiFi, Ethernet, VPN, Hyper-V...), porque si solo
-    sale por una, el telefono puede quedar en otra red y no responder."""
-    import select
-    ips = []
-    try:
-        ips = [ai[4][0] for ai in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
-    except OSError:
-        pass
-    ips = [ip for ip in dict.fromkeys(ips) if not ip.startswith(("127.", "169.254."))] or ["0.0.0.0"]
-    socks = []
-    for ip in ips:
+def discover_lan(targets=None, timeout=1.0):
+    """Busca el telefono en la red local con un broadcast UDP. Devuelve su IP o None."""
+    if targets is None:
+        targets = ["255.255.255.255"]
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            s.bind((ip, 0))
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if not ip.startswith("127."):
+                    targets.append(ip.rsplit(".", 1)[0] + ".255")
         except OSError:
-            continue
-        socks.append(s)
-        targets = ["255.255.255.255"] + ([ip.rsplit(".", 1)[0] + ".255"] if ip != "0.0.0.0" else [])
+            pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(timeout)
         for t in targets:
             try:
                 s.sendto(b"SB_DISCOVER", (t, DISCOVERY_PORT))
             except OSError:
                 pass
-    try:
-        deadline = time.time() + timeout
-        while socks and time.time() < deadline:
-            ready, _, _ = select.select(socks, [], [], max(0.0, deadline - time.time()))
-            for s in ready:
-                try:
-                    data, addr = s.recvfrom(64)
-                except OSError:
-                    continue
-                log.info("Respuesta de busqueda WiFi de %s: %r", addr[0], data[:40])
-                if data.startswith(b"SB_HERE"):
-                    return addr[0]
+        while True:
+            data, addr = s.recvfrom(64)
+            log.info("Respuesta de busqueda WiFi de %s: %r", addr[0], data[:40])
+            if data.startswith(b"SB_HERE"):
+                return addr[0]
+    except (socket.timeout, OSError):
         return None
     finally:
-        for s in socks:
-            s.close()
-
-
-def phone_listening(ip, timeout=0.8):
-    """True si hay algo escuchando en el puerto de ScreenBridge de esa IP (la app esta abierta)."""
-    try:
-        with socket.create_connection((ip, PORT), timeout=timeout):
-            return True
-    except OSError:
-        return False
+        s.close()
 
 
 def startup_path():
@@ -275,53 +306,26 @@ def startup_path():
     return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "ScreenBridge.cmd")
 
 
-TASK_NAME = "ScreenBridge"
-
-
-def _task_exists():
-    try:
-        r = subprocess.run(["schtasks", "/query", "/tn", TASK_NAME], capture_output=True,
-                           creationflags=_NOWIN, timeout=15)
-        return r.returncode == 0
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def is_startup():
     p = startup_path()
-    return bool((p and os.path.exists(p)) or (sys.platform == "win32" and _task_exists()))
+    return bool(p and os.path.exists(p))
 
 
 def set_startup(on):
-    """Con permisos de administrador usa una tarea programada 'con los mayores privilegios',
-    asi el monitor virtual se maneja sin pedir confirmacion (UAC) en cada inicio de sesion."""
     p = startup_path()
     if not p:
         return False
-    exe = sys.executable
-    if exe.lower().endswith("python.exe"):
-        exe = exe[:-10] + "pythonw.exe"
-    script = os.path.abspath(__file__)
     try:
         if on:
-            if is_admin():
-                r = subprocess.run(["schtasks", "/create", "/tn", TASK_NAME, "/tr", f'"{exe}" "{script}"',
-                                    "/sc", "onlogon", "/rl", "highest", "/f"],
-                                   capture_output=True, creationflags=_NOWIN, timeout=20)
-                if r.returncode == 0:
-                    if os.path.exists(p):
-                        os.remove(p)
-                    return True
+            exe = sys.executable
+            if exe.lower().endswith("python.exe"):
+                exe = exe[:-10] + "pythonw.exe"
             with open(p, "w") as f:
-                f.write(f'@echo off\r\nstart "" /min "{exe}" "{script}"\r\n')
-        else:
-            if _task_exists():
-                subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"], capture_output=True,
-                               creationflags=_NOWIN, timeout=20)
-            if os.path.exists(p):
-                os.remove(p)
+                f.write(f'@echo off\r\nstart "" /min "{exe}" "{os.path.abspath(__file__)}"\r\n')
+        elif os.path.exists(p):
+            os.remove(p)
         return True
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return False
 
 
@@ -560,26 +564,88 @@ def open_grabber(classes, index, errors):
     return None, None, []
 
 
+# ------------------------------------------------------------- codificador
+
+# (nombre del codificador, etiqueta, [opciones a probar de mas a menos especificas])
+GPU_ENCODERS = [
+    ("h264_amf", "GPU AMD", [
+        {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "profile": "constrained_baseline",
+         "header_insertion_mode": "idr"},
+        {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "header_insertion_mode": "idr"},
+        {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr"},
+        {}]),
+    ("h264_nvenc", "GPU NVIDIA", [
+        {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1"},
+        {}]),
+    ("h264_qsv", "GPU Intel", [
+        {"preset": "veryfast"},
+        {}]),
+]
+ENCODER_CHOICES = ["Auto (GPU si hay)", "CPU (x264)"]
+
+
+def x264_options(fps, bitrate=0):
+    params = f"repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0"
+    if bitrate:
+        kbps = bitrate // 1000
+        # Buffer de control de tasa de ~2 frames: acota el tamano de cada frame (sobre todo los
+        # keyframes) para que no se formen rafagas que se encolen en el cable o en la tablet.
+        params += f":vbv-maxrate={kbps}:vbv-bufsize={max(100, kbps * 2 // fps)}"
+    return {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline", "x264-params": params}
+
+
+def make_encoder(av, name, opts, w, h, fps, bitrate, pix):
+    ctx = av.CodecContext.create(name, "w")
+    ctx.width, ctx.height = w, h
+    ctx.pix_fmt = pix
+    ctx.time_base = Fraction(1, fps)
+    ctx.framerate = Fraction(fps, 1)
+    ctx.gop_size = fps
+    ctx.bit_rate = bitrate
+    if opts:
+        ctx.options = dict(opts)
+    ctx.open()
+    return ctx
+
+
+def open_encoder(av, mode, w, h, fps, bitrate):
+    """Abre el mejor codificador H.264 disponible. Devuelve (contexto, etiqueta, pix_fmt).
+    Cada codificador de GPU se prueba con un frame de ensayo antes de usarlo."""
+    if not mode.startswith("CPU"):
+        for name, label, option_sets in GPU_ENCODERS:
+            pix = "nv12" if name == "h264_qsv" else "yuv420p"
+            for opts in option_sets:
+                try:
+                    probe = make_encoder(av, name, opts, w, h, fps, bitrate, pix)
+                    test = av.VideoFrame(w, h, pix)
+                    test.pts = 0
+                    packets = list(probe.encode(test)) + list(probe.encode(None))
+                    del probe
+                    if not packets:
+                        raise RuntimeError("el codificador no produjo salida")
+                    return make_encoder(av, name, opts, w, h, fps, bitrate, pix), label, pix
+                except Exception:  # noqa: BLE001
+                    continue
+    ctx = make_encoder(av, "libx264", x264_options(fps, bitrate), w, h, fps, bitrate, "yuv420p")
+    return ctx, "CPU (x264)", "yuv420p"
+
+
 # --------------------------------------------------------------------- sesion
 
 class Session:
     def __init__(self, on_closed, monitor, max_width, fps, send_audio, control, mouse=None,
-                 backend="Auto", color="16 bits (rapido)", level="Rapido", pen=True):
+                 backend="Auto", encoder="Auto (GPU si hay)"):
         self.on_closed = on_closed
         self.monitor_index = monitor
         self.backend = backend
-        self.color32 = color.startswith("32")
-        self.level = sb_codec.LZ4_CHOICES.index(level) if level in sb_codec.LZ4_CHOICES else 0
+        self.encoder = encoder
         self.grabber_name = ""
         self.encoder_name = ""
         self.max_width = max_width
         self.fps = fps
         self.send_audio = send_audio
         self.control = control
-        self.use_pen = pen
-        self.warn = ""                 # aviso del monitor virtual (se muestra al conectar)
         self.mouse = mouse or Mouse()
-        self.pen = None
         self.sock = None
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -587,6 +653,10 @@ class Session:
         self.audio_error = None
         self.size = (0, 0)
         self.mon = None
+        self.dropping = False        # descartando frames hasta el proximo keyframe
+        self.dropped = 0
+        self.force_key = False
+        self.key_requested = False
 
     # -- conexion
     def connect(self, host, usb, adb_target=""):
@@ -630,6 +700,9 @@ class Session:
             try:
                 s = socket.create_connection((host, PORT), timeout=8)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                # Buffer de envio pequeno: asi un atraso se nota enseguida (y se descarta) en vez de
+                # acumular segundos de video en cola.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
                 if usb:
                     # adb acepta la conexion aunque la app aun no escuche: comprobar que sigue viva
                     s.settimeout(0.8)
@@ -671,8 +744,6 @@ class Session:
                 fn()
             except Exception:  # noqa: BLE001
                 pass
-        if self.pen:
-            self.pen.close()
         self.on_closed()
 
     def send(self, mtype, payload=b""):
@@ -685,10 +756,49 @@ class Session:
             log.warning("Fallo al enviar al telefono: %s", e)
             self.close()
 
-    # -- video: captura -> tiles que cambiaron -> LZ4 -> telefono
+    def send_video(self, key, data):
+        """Envia un frame de video, o lo descarta si el telefono/cable no da abasto.
+        Tras descartar uno se saltan todos hasta el siguiente keyframe (los intermedios no se
+        pueden decodificar sin el anterior) y se pide un keyframe nuevo en cuanto hay espacio."""
+        if self.stop.is_set() or not self.sock:
+            return
+        if not DROP_ON_BACKLOG:
+            self.send(T_VIDEO, bytes([1 if key else 0]) + data)
+            return
+        try:
+            # Si ya estamos descartando no se espera; si no, se aguarda un momento por espacio para
+            # absorber rafagas pasajeras (un frame grande) sin tirar video innecesariamente.
+            writable = bool(select.select([], [self.sock], [], 0 if self.dropping else 0.08)[1])
+        except (OSError, ValueError):
+            self.close()
+            return
+        if not writable:
+            if not self.dropping:
+                log.warning("Telefono/cable saturado: descartando video hasta el proximo keyframe")
+            self.dropping = True
+            self.dropped += 1
+            if key:
+                self.key_requested = False      # el keyframe se perdio: hay que pedir otro
+            return
+        if self.dropping:
+            if not key:
+                self.dropped += 1
+                if not self.key_requested:          # hay espacio otra vez: pedir un keyframe ya
+                    self.force_key = self.key_requested = True
+                return
+            self.dropping = False
+            log.info("Video reanudado (%d frames descartados en total)", self.dropped)
+        if key:
+            self.key_requested = False
+        self.send(T_VIDEO, bytes([1 if key else 0]) + data)
+
+    # -- video: captura -> H.264 -> telefono
     def _video_loop(self):
         grabber = None
         try:
+            import av
+            import numpy as np
+
             errors = []
             grabber, arr, rest = open_grabber(GRABBERS[self.backend], self.monitor_index, errors)
             if grabber is None:
@@ -704,15 +814,16 @@ class Session:
             w, h = int(sw * scale) // 2 * 2, int(sh * scale) // 2 * 2
             self.size = (w, h)
 
-            enc = sb_codec.FrameEncoder(w, h, self.color32, self.level)
-            self.encoder_name = f"LZ4 {'32' if self.color32 else '16'} bits"
-            log.info("Codificador: %s (%s), salida %dx%d @ %d fps", self.encoder_name,
-                     sb_codec.LZ4_CHOICES[self.level], w, h, self.fps)
-            self.send(T_HELLO, enc.hello_payload())
-            st_frames, st_tiles, st_bytes, st_t = 0, 0, 0, time.perf_counter()
+            bitrate = int(min(12_000_000, max(2_000_000, w * h * self.fps * 0.07)))
+            ctx, self.encoder_name, pix = open_encoder(av, self.encoder, w, h, self.fps, bitrate)
+            log.info("Codificador: %s (%s), salida %dx%d @ %d fps, %d bps",
+                     self.encoder_name, pix, w, h, self.fps, bitrate)
+            self.send(T_HELLO, struct.pack(">HH", w, h))
+            cfg_cache = b""
+            st_frames, st_bytes, st_t, key_logged = 0, 0, time.perf_counter(), False
 
             black, white = cursor_masks(max(1, round(sh / 1080)))
-            period, nxt = 1.0 / self.fps, time.perf_counter()
+            period, nxt, n = 1.0 / self.fps, time.perf_counter(), 0
             while not self.stop.is_set():
                 if arr is None:
                     try:
@@ -730,21 +841,46 @@ class Session:
                 pos = cursor_pos()
                 if pos:
                     draw_cursor(arr, pos[0] - mon["left"], pos[1] - mon["top"], black, white)
-                frame = sb_codec.resize_bgra(arr, w, h)
+                frame = av.VideoFrame.from_ndarray(arr, format="bgra")
                 arr = None
-                msgs, ntiles = enc.encode(frame)
-                for payload in msgs:
-                    self.send(T_FRAME, payload)
-                    st_bytes += len(payload)
-                if msgs:
+                frame = frame.reformat(width=w, height=h, format=pix)
+                frame.pts = n
+                n += 1
+                if self.force_key:
+                    self.force_key = False
+                    try:
+                        from av.video.frame import PictureType
+                        frame.pict_type = PictureType.I
+                    except Exception:  # noqa: BLE001
+                        try:
+                            frame.pict_type = "I"
+                        except Exception:  # noqa: BLE001
+                            pass
+                for pkt in ctx.encode(frame):
+                    nals = split_nals(bytes(pkt))
+                    key = is_keyframe(nals)
+                    cfg = extract_config(nals)
+                    if cfg:
+                        cfg_cache = cfg
+                    elif not cfg_cache:                      # algunos codificadores de GPU solo
+                        try:                                 # dan SPS/PPS en el extradata
+                            cfg_cache = extradata_config(ctx.extradata)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if key and cfg_cache:
+                        self.send(T_CONFIG, cfg_cache)
+                    self.send_video(key, bytes(pkt))
                     st_frames += 1
-                    st_tiles += ntiles
+                    st_bytes += pkt.size
+                    if key and not key_logged:
+                        key_logged = True
+                        log.info("Primer keyframe enviado (%d bytes, config SPS/PPS: %d bytes)",
+                                 pkt.size, len(cfg_cache))
                 now = time.perf_counter()
                 if now - st_t >= 5:
-                    log.info("Enviando: %.1f cuadros/s con cambios, %.0f tiles/cuadro, %.0f KB/s",
-                             st_frames / (now - st_t), st_tiles / max(1, st_frames),
-                             st_bytes / 1024 / (now - st_t))
-                    st_frames, st_tiles, st_bytes, st_t = 0, 0, 0, now
+                    log.info("Enviando: %d paquetes, %.0f KB/s, %.1f fps, descartados acumulados: %d", st_frames,
+                             st_bytes / 1024 / (now - st_t), st_frames / (now - st_t), self.dropped)
+                    st_frames, st_bytes, st_t = 0, 0, now
                 nxt += period
                 delay = nxt - time.perf_counter()
                 if delay > 0:
@@ -766,8 +902,6 @@ class Session:
                 mtype, payload = read_message(self.sock)
                 if mtype == T_TOUCH and len(payload) >= 9 and self.control and self.mon:
                     self.handle_touch(*struct.unpack(">Bff", payload[:9]))
-                elif mtype == T_PEN and len(payload) >= 22 and self.control and self.use_pen and self.mon:
-                    self.handle_pen(*struct.unpack(">BBfffff", payload[:22]))
         except (ConnectionError, OSError):
             pass
         finally:
@@ -781,27 +915,6 @@ class Session:
         if action == 0:
             self.mouse.button(True)
         elif action == 2:
-            self.mouse.button(False)
-
-    def handle_pen(self, action, flags, nx, ny, pressure, tilt_x, tilt_y):
-        mon = self.mon
-        x = mon["left"] + min(max(nx, 0.0), 1.0) * (mon["width"] - 1)
-        y = mon["top"] + min(max(ny, 0.0), 1.0) * (mon["height"] - 1)
-        if self.pen is None:
-            self.pen = sb_pen.PenInjector()
-            log.info("Lapiz de Windows (Windows Ink): %s", "disponible" if self.pen.available
-                     else "NO disponible, se usa como mouse (" + self.pen.error + ")")
-        if self.pen.available and self.pen.inject(action, x, y, pressure, tilt_x, tilt_y,
-                                                  barrel=bool(flags & sb_pen.F_BARREL),
-                                                  eraser=bool(flags & sb_pen.F_ERASER)):
-            return
-        # sin Windows Ink: el lapiz funciona como un mouse
-        if action in (sb_pen.A_LEAVE,):
-            return
-        self.mouse.move(x, y)
-        if action == sb_pen.A_DOWN:
-            self.mouse.button(True)
-        elif action == sb_pen.A_UP:
             self.mouse.button(False)
 
     # -- audio de la PC -> telefono
@@ -840,8 +953,7 @@ class App(tk.Tk):
         self.probing = False
         self.vdd_lock = threading.Lock()
         self.vdd_instance = None
-        self.vdd_owned = False          # True mientras el monitor virtual esta activo por nosotros
-        self.usb_cooldown = 0.0         # si USB falla, se prueba WiFi hasta esta hora
+        self.vdd_owned = False          # True si fuimos nosotros quienes activamos el monitor virtual
         cfg = self._load_cfg()
         pad = {"padx": 8, "pady": 3}
 
@@ -866,7 +978,7 @@ class App(tk.Tk):
         c.grid(row=2, column=0, sticky="w", **pad)
         if sys.platform != "win32":
             c.state(["disabled"])
-        v = ttk.Checkbutton(box, text="Monitor virtual: activarlo solo mientras esta conectado",
+        v = ttk.Checkbutton(box, text="Activar el monitor virtual solo mientras esta conectado",
                             variable=self.vdd_auto, command=self._vdd_auto_changed)
         v.grid(row=3, column=0, sticky="w", **pad)
         if sys.platform != "win32":
@@ -906,14 +1018,10 @@ class App(tk.Tk):
         self.cap_var = tk.StringVar(value=cfg.get("capture", "Auto"))
         ttk.Combobox(box2, textvariable=self.cap_var, values=list(GRABBERS), state="readonly",
                      width=18).grid(row=5, column=1, sticky="w", **pad)
-        ttk.Label(box2, text="Color:").grid(row=7, column=0, sticky="w", **pad)
-        self.color_var = tk.StringVar(value=cfg.get("color", sb_codec.COLOR_CHOICES[0]))
-        ttk.Combobox(box2, textvariable=self.color_var, values=sb_codec.COLOR_CHOICES, state="readonly",
+        ttk.Label(box2, text="Codificador:").grid(row=7, column=0, sticky="w", **pad)
+        self.enc_var = tk.StringVar(value=cfg.get("encoder", ENCODER_CHOICES[0]))
+        ttk.Combobox(box2, textvariable=self.enc_var, values=ENCODER_CHOICES, state="readonly",
                      width=18).grid(row=7, column=1, sticky="w", **pad)
-        ttk.Label(box2, text="Compresion LZ4:").grid(row=8, column=0, sticky="w", **pad)
-        self.lz4_var = tk.StringVar(value=cfg.get("lz4", sb_codec.LZ4_CHOICES[0]))
-        ttk.Combobox(box2, textvariable=self.lz4_var, values=sb_codec.LZ4_CHOICES, state="readonly",
-                     width=18).grid(row=8, column=1, sticky="w", **pad)
 
         box3 = ttk.LabelFrame(self, text="Opciones")
         box3.grid(row=4, column=0, sticky="ew", padx=10, pady=4)
@@ -923,10 +1031,7 @@ class App(tk.Tk):
                         ).grid(row=0, column=0, sticky="w", **pad)
         ttk.Checkbutton(box3, text="Controlar la PC con el toque del telefono", variable=self.control
                         ).grid(row=1, column=0, sticky="w", **pad)
-        self.pen = tk.BooleanVar(value=cfg.get("pen", True))
-        ttk.Checkbutton(box3, text="Usar el lapiz de la tablet (con presion)", variable=self.pen
-                        ).grid(row=2, column=0, sticky="w", **pad)
-        ttk.Button(box3, text="Abrir registro (log)", command=open_log).grid(row=3, column=0, sticky="w", **pad)
+        ttk.Button(box3, text="Abrir registro (log)", command=open_log).grid(row=2, column=0, sticky="w", **pad)
 
         box4 = ttk.LabelFrame(self, text="Conexion manual (opcional)")
         box4.grid(row=5, column=0, sticky="ew", padx=10, pady=4)
@@ -950,7 +1055,6 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._quit)
         self.after(300, self._tick)
         self.after(500, self._auto_tick)
-        self.after(1200, self._vdd_cleanup_idle)
 
     # -- configuracion
     def _load_cfg(self):
@@ -966,8 +1070,7 @@ class App(tk.Tk):
                 json.dump({"ip": self.ip.get(), "usb": self.usb.get(), "adb_target": self.adb_target.get(),
                            "res": self.res_var.get(), "fps": self.fps_var.get(), "audio": self.audio.get(),
                            "control": self.control.get(), "monitor": self.mon_var.get(),
-                           "capture": self.cap_var.get(), "color": self.color_var.get(),
-                           "lz4": self.lz4_var.get(), "pen": self.pen.get(),
+                           "capture": self.cap_var.get(), "encoder": self.enc_var.get(),
                            "auto": self.auto.get(), "minimize": self.minimize.get(),
                            "vdd_auto": self.vdd_auto.get()}, f)
         except OSError:
@@ -1043,65 +1146,49 @@ class App(tk.Tk):
                 f'python "{os.path.abspath(__file__)}"')
 
     def _vdd_prepare(self):
-        """(Hilo de trabajo) Activa el monitor virtual. Devuelve (indice del monitor nuevo o None, aviso).
-        Nunca bloquea la conexion: si algo falla devuelve el motivo en 'aviso' y se sigue con el
-        monitor elegido en la lista."""
+        """(Hilo de trabajo) Activa el monitor virtual y devuelve el indice del monitor nuevo,
+        o None si ya estaba activo y hay que usar el monitor elegido en la lista."""
         with self.vdd_lock:
             if not is_admin():
-                return None, ("El monitor virtual no se pudo activar: ScreenBridge necesita permisos de "
-                              "administrador (pulsa 'Reabrir como administrador'). Se usa el monitor elegido.")
+                raise RuntimeError(
+                    "Para activar el monitor virtual automaticamente, ScreenBridge debe ejecutarse como "
+                    "administrador. Pulsa 'Reabrir como administrador' o desmarca esa opcion.")
             inst, enabled = find_vdd_instance()
             if not inst:
-                return None, ("No se encontro el driver 'Virtual Display Driver' (boton 'Instalar monitor "
-                              "virtual'). Se usa el monitor elegido.")
+                raise RuntimeError(
+                    "No se encontro el driver 'Virtual Display Driver'. Instalalo (boton 'Instalar monitor "
+                    "virtual') o desmarca 'Activar el monitor virtual solo mientras esta conectado'.")
             self.vdd_instance = inst
             log.info("Driver de monitor virtual: %s (activo=%s)", inst, enabled)
-            self.vdd_owned = True                # al terminar siempre se apaga, aunque ya estuviera activo
-            if enabled:
-                return None, ""
+            if enabled:                      # ya estaba activo: no lo tocamos ni lo apagamos despues
+                self.vdd_owned = False
+                return None
             before = monitor_geoms()
             ok, msg = set_vdd_enabled(inst, True)
             log.info("Activar monitor virtual: ok=%s %s", ok, msg[:200])
             if not ok:
-                self.vdd_owned = False
-                return None, "No se pudo activar el monitor virtual: " + msg[:150]
+                raise RuntimeError("No se pudo activar el monitor virtual:\n" + msg)
+            self.vdd_owned = True
             idx = wait_for_new_monitor(before)
             log.info("Monitor virtual nuevo: indice %s", idx)
             if idx is None:
-                return None, ("El driver se activo pero no aparecio un monitor nuevo. Abre Virtual Driver "
-                              "Control y deja 'Virtual displays' en 1.")
-            return idx, ""
+                raise RuntimeError(
+                    "El driver se activo, pero no aparecio ningun monitor nuevo. Abre Virtual Driver Control "
+                    "y deja 'Virtual displays' en 1.")
+            return idx
 
     def _vdd_release(self, wait=False):
-        """Desactiva el monitor virtual (asi desaparece de la configuracion de pantalla)."""
+        """Desactiva el monitor virtual si lo activamos nosotros."""
         def job():
             with self.vdd_lock:
                 if self.vdd_owned and self.vdd_instance:
                     ok, msg = set_vdd_enabled(self.vdd_instance, False)
                     log.info("Desactivar monitor virtual: ok=%s %s", ok, msg[:200])
-                    if ok:
-                        self.vdd_owned = False
+                    self.vdd_owned = False
         if wait:
             job()
         else:
             threading.Thread(target=job, daemon=True).start()
-
-    def _vdd_cleanup_idle(self):
-        """Al abrir el programa: si el monitor virtual quedo activo (lo deja asi el instalador, o un
-        cierre brusco), se apaga: solo debe existir mientras hay una conexion."""
-        if not (self.vdd_auto.get() and sys.platform == "win32" and is_admin()):
-            return
-
-        def job():
-            with self.vdd_lock:
-                if self.session:
-                    return
-                inst, enabled = find_vdd_instance()
-                if inst and enabled:
-                    ok, msg = set_vdd_enabled(inst, False)
-                    log.info("Limpieza al iniciar: monitor virtual apagado ok=%s %s", ok, msg[:200])
-                    self.events.put(("vdd_cleaned",))
-        threading.Thread(target=job, daemon=True).start()
 
     # -- estado / botones
     def _update_main_button(self):
@@ -1139,16 +1226,15 @@ class App(tk.Tk):
             self.probing = True
             if not self.big_status.get().startswith("Buscando"):
                 self.big_status.set("Buscando celular (USB / WiFi)...")
-            threading.Thread(target=self._probe, args=(self.adb_target.get().strip(), time.time() < self.usb_cooldown, self.ip.get().strip()),
-                             daemon=True).start()
+            threading.Thread(target=self._probe, args=(self.adb_target.get().strip(),), daemon=True).start()
         self.after(AUTO_INTERVAL_MS, self._auto_tick)
 
-    def _probe(self, target, skip_usb=False, saved_ip=""):
+    def _probe(self, target):
         # OJO: aqui no se leen variables de Tk (este no es el hilo principal)
         found, hint = None, ""
         try:
             adb = find_adb()
-            if adb and not skip_usb:
+            if adb:
                 if target and ":" in target:
                     adb_run(adb, "connect", target, check=False, timeout=8)
                 devs = adb_devices(adb)
@@ -1157,14 +1243,10 @@ class App(tk.Tk):
                     found = ("usb", ready[0])
                 elif any(st == "unauthorized" for _, st in devs):
                     hint = "Acepta 'Permitir depuracion USB' en la pantalla del celular."
-            elif not adb:
-                hint = ("No se encontro adb, por eso USB no funciona (solo WiFi). Instalalo con "
-                        "'winget install Google.PlatformTools' o copia la carpeta platform-tools junto a este programa.")
+            else:
+                hint = "No se encontro adb: solo se buscara por WiFi."
             if not found:
                 ip = discover_lan()
-                if not ip and saved_ip and ":" not in saved_ip and phone_listening(saved_ip):
-                    ip = saved_ip                    # el broadcast no llego, pero la ultima IP sigue respondiendo
-                    log.info("Telefono encontrado por la ultima IP conocida: %s", ip)
                 if ip:
                     found = ("lan", ip)
         except Exception as e:  # noqa: BLE001
@@ -1194,12 +1276,11 @@ class App(tk.Tk):
         sess = Session(on_closed=lambda: self.events.put(("closed", sess)), monitor=mon_index or 1,
                        max_width=RES_OPTIONS[self.res_var.get()], fps=int(self.fps_var.get()),
                        send_audio=self.audio.get(), control=self.control.get(), backend=self.cap_var.get(),
-                       color=self.color_var.get(), level=self.lz4_var.get(), pen=self.pen.get())
+                       encoder=self.enc_var.get())
         sess.auto = auto
         sess.mode = "USB" if usb else f"WiFi ({host})"
-        sess.host = host
-        log.info("Conectando: modo=%s host=%r adb_target=%r monitor_virtual_auto=%s color=%r lz4=%r captura=%r",
-                 sess.mode, host, target, use_vdd, self.color_var.get(), self.lz4_var.get(), self.cap_var.get())
+        log.info("Conectando: modo=%s host=%r adb_target=%r monitor_virtual_auto=%s codificador=%r captura=%r",
+                 sess.mode, host, target, use_vdd, self.enc_var.get(), self.cap_var.get())
         self.session = sess
         self.big_status.set("Conectando...")
         self.status.set("Conectando...")
@@ -1209,13 +1290,9 @@ class App(tk.Tk):
             try:
                 if use_vdd:
                     self.events.put(("note", sess, "Activando el monitor virtual..."))
-                    idx, warn = self._vdd_prepare()
+                    idx = self._vdd_prepare()
                     if idx:
                         sess.monitor_index = idx
-                    if warn:
-                        sess.warn = warn
-                        log.warning("Monitor virtual: %s", warn)
-                        self.events.put(("hint", sess, warn))
                 sess.connect(host, usb, target)
                 sess.start()
                 self.events.put(("connected", sess))
@@ -1228,8 +1305,6 @@ class App(tk.Tk):
         sess, self.session = self.session, None
         if sess:
             sess.stop.set()
-            if sess.pen:
-                sess.pen.close()
             for fn in (lambda: sess.sock.shutdown(socket.SHUT_RDWR), lambda: sess.sock.close()):
                 try:
                     fn()
@@ -1244,9 +1319,6 @@ class App(tk.Tk):
         try:
             while True:
                 ev = self.events.get_nowait()
-                if ev[0] == "vdd_cleaned":
-                    self.refresh_monitors(select=self.mon_var.get())
-                    continue
                 if ev[0] == "probe":
                     self.probing = False
                     found, hint = ev[1], ev[2]
@@ -1260,23 +1332,17 @@ class App(tk.Tk):
                     continue
                 if ev[0] == "note":
                     self.status.set(ev[2])
-                elif ev[0] == "hint":
-                    self.hint.set(ev[2][:300])
                 elif ev[0] == "connected":
-                    if not ev[1].mode.startswith("USB"):
-                        self.ip.set(ev[1].host)               # se recuerda para la proxima vez
                     self._save_cfg()
                     self.big_status.set(f"Conectado por {ev[1].mode}")
                     self.status.set("Enviando pantalla...")
-                    self.hint.set(ev[1].warn[:300])
+                    self.hint.set("")
                     self._update_main_button()
                     self.after(1500, self._show_backend)
                     if self.minimize.get():
                         self.after(2500, self.iconify)
                 elif ev[0] == "error":
                     auto = getattr(ev[1], "auto", False)
-                    if auto and getattr(ev[1], "mode", "") == "USB":     # USB fallo: probar WiFi un rato
-                        self.usb_cooldown = time.time() + 30
                     self._disconnect("Buscando celular (USB / WiFi)..." if auto else "Error de conexion")
                     self.hint.set(ev[2][:200] if auto else "")
                     if not auto:
@@ -1308,38 +1374,19 @@ class App(tk.Tk):
         self.destroy()
 
 
-def _auto_elevate():
-    """Con el monitor virtual automatico hace falta ser administrador: se reabre solo (un aviso UAC)."""
-    if sys.platform != "win32" or is_admin() or "--no-admin" in sys.argv:
-        return
-    try:
-        with open(CONFIG_PATH) as f:
-            wants_vdd = json.load(f).get("vdd_auto", True)
-    except (OSError, ValueError):
-        wants_vdd = True
-    if wants_vdd and relaunch_as_admin() > 32:
-        sys.exit(0)
-
-
 if __name__ == "__main__":
-    if sb_codec is None:
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showerror("Faltan dependencias", f"{CODEC_ERROR}\n\nInstala con:\npip install -r requirements.txt")
-        sys.exit(1)
     try:
-        import mss, numpy  # noqa: F401,E401
+        import av, mss, numpy  # noqa: F401,E401
     except ImportError as e:
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror("Faltan dependencias", f"{e}\n\nInstala con:\npip install -r requirements.txt")
+        messagebox.showerror("Faltan dependencias", f"{e}\n\nInstala con:\npip install av numpy mss soundcard pillow")
         sys.exit(1)
-    _auto_elevate()
     setup_logging()
-    log.info("ScreenBridge iniciado. Python %s, OpenCV=%s, admin=%s", sys.version.split()[0],
-             "si" if sb_codec.cv2 is not None else "no (se usa numpy: mas lento)", is_admin())
-    app = App()
     try:
-        app.mainloop()
-    finally:
-        app._vdd_release(wait=True)          # el monitor virtual nunca debe quedar encendido
+        import av as _av
+        log.info("ScreenBridge iniciado. Python %s, PyAV %s, admin=%s",
+                 sys.version.split()[0], getattr(_av, "__version__", "?"), is_admin())
+    except Exception:  # noqa: BLE001
+        pass
+    App().mainloop()
